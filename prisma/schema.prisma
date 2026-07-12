@@ -1,0 +1,417 @@
+// AssetFlow — Prisma Schema
+// Core ERP data model: org setup, asset lifecycle, allocation, booking,
+// maintenance, audits, notifications, activity log.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  ASSET_MANAGER
+  DEPARTMENT_HEAD
+  EMPLOYEE
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum DepartmentStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum AssetStatus {
+  AVAILABLE
+  ALLOCATED
+  RESERVED
+  UNDER_MAINTENANCE
+  LOST
+  RETIRED
+  DISPOSED
+}
+
+enum AssetCondition {
+  NEW
+  GOOD
+  FAIR
+  POOR
+  DAMAGED
+}
+
+enum AllocationStatus {
+  ACTIVE
+  RETURNED
+  OVERDUE
+}
+
+enum TransferStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+enum BookingStatus {
+  UPCOMING
+  ONGOING
+  COMPLETED
+  CANCELLED
+}
+
+enum MaintenancePriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum MaintenanceStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  TECHNICIAN_ASSIGNED
+  IN_PROGRESS
+  RESOLVED
+}
+
+enum AuditCycleStatus {
+  DRAFT
+  IN_PROGRESS
+  CLOSED
+}
+
+enum AuditVerificationResult {
+  PENDING
+  VERIFIED
+  MISSING
+  DAMAGED
+}
+
+enum NotificationType {
+  ASSET_ASSIGNED
+  MAINTENANCE_APPROVED
+  MAINTENANCE_REJECTED
+  BOOKING_CONFIRMED
+  BOOKING_CANCELLED
+  BOOKING_REMINDER
+  TRANSFER_APPROVED
+  OVERDUE_RETURN
+  AUDIT_DISCREPANCY
+}
+
+// ---------------------------------------------------------------------------
+// ORG SETUP
+// ---------------------------------------------------------------------------
+
+model Department {
+  id           String            @id @default(cuid())
+  name         String
+  status       DepartmentStatus  @default(ACTIVE)
+  headId       String?           @unique
+  head         Employee?         @relation("DepartmentHead", fields: [headId], references: [id])
+  parentId     String?
+  parent       Department?       @relation("DepartmentHierarchy", fields: [parentId], references: [id])
+  children     Department[]      @relation("DepartmentHierarchy")
+
+  employees    Employee[]        @relation("EmployeeDepartment")
+  assets       Asset[]
+  allocations  AllocationRecord[] @relation("DeptAllocations")
+
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+}
+
+model AssetCategory {
+  id            String   @id @default(cuid())
+  name          String   @unique
+  description   String?
+  // Dynamic per-category fields, e.g. { "warrantyPeriodMonths": 24 }
+  customFields  Json?
+  assets        Asset[]
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model Employee {
+  id            String       @id @default(cuid())
+  name          String
+  email         String       @unique
+  passwordHash  String
+  role          Role         @default(EMPLOYEE)
+  status        UserStatus   @default(ACTIVE)
+
+  departmentId  String?
+  department    Department?  @relation("EmployeeDepartment", fields: [departmentId], references: [id])
+
+  headOfDept    Department?  @relation("DepartmentHead")
+
+  // Relations to activity across the app
+  allocations         AllocationRecord[]     @relation("EmployeeAllocations")
+  transfersFrom        TransferRequest[]      @relation("TransferFromEmployee")
+  transfersTo           TransferRequest[]      @relation("TransferToEmployee")
+  transfersApproved    TransferRequest[]      @relation("TransferApprover")
+  bookings              Booking[]              @relation("BookingRequester")
+  maintenanceRaised    MaintenanceRequest[]    @relation("MaintenanceRaisedBy")
+  maintenanceApproved  MaintenanceRequest[]    @relation("MaintenanceApprover")
+  maintenanceAssigned  MaintenanceRequest[]    @relation("MaintenanceTechnician")
+  auditAssignments     AuditAssignment[]
+  notifications         Notification[]
+  activityLogs          ActivityLog[]
+  assetsRegistered     Asset[]                 @relation("AssetRegisteredBy")
+
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// ASSETS
+// ---------------------------------------------------------------------------
+
+model Asset {
+  id               String          @id @default(cuid())
+  assetTag         String          @unique // e.g. AF-0001
+  name             String
+  categoryId       String
+  category         AssetCategory   @relation(fields: [categoryId], references: [id])
+
+  serialNumber     String?
+  acquisitionDate  DateTime?
+  acquisitionCost  Decimal?        @db.Decimal(12, 2) // reporting only, not linked to accounting
+  condition        AssetCondition  @default(GOOD)
+  location         String?
+  photoUrl         String?
+  documentUrls     String[]        @default([])
+  isBookable       Boolean         @default(false) // shared/bookable resource flag
+
+  status           AssetStatus     @default(AVAILABLE)
+
+  departmentId     String?
+  department       Department?     @relation(fields: [departmentId], references: [id])
+
+  registeredById   String
+  registeredBy     Employee        @relation("AssetRegisteredBy", fields: [registeredById], references: [id])
+
+  allocations           AllocationRecord[]
+  transferRequests       TransferRequest[]
+  bookings                Booking[]
+  maintenanceRequests    MaintenanceRequest[]
+  auditItems              AuditItem[]
+
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  @@index([status])
+  @@index([categoryId])
+  @@index([departmentId])
+}
+
+// Allocation history — one row per allocation "stint". Current holder is the
+// row with status ACTIVE or OVERDUE for that asset (enforced in app logic).
+model AllocationRecord {
+  id                  String            @id @default(cuid())
+  assetId             String
+  asset               Asset             @relation(fields: [assetId], references: [id])
+
+  employeeId          String?
+  employee            Employee?         @relation("EmployeeAllocations", fields: [employeeId], references: [id])
+
+  departmentId        String?
+  department          Department?       @relation("DeptAllocations", fields: [departmentId], references: [id])
+
+  allocatedAt         DateTime          @default(now())
+  expectedReturnDate  DateTime?
+  returnedAt          DateTime?
+  returnConditionNote String?
+
+  status              AllocationStatus  @default(ACTIVE)
+
+  transferRequests    TransferRequest[]
+
+  createdAt           DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  @@index([assetId, status])
+}
+
+model TransferRequest {
+  id                  String          @id @default(cuid())
+  assetId             String
+  asset               Asset           @relation(fields: [assetId], references: [id])
+
+  allocationId        String?
+  allocation          AllocationRecord? @relation(fields: [allocationId], references: [id])
+
+  fromEmployeeId       String?
+  fromEmployee         Employee?       @relation("TransferFromEmployee", fields: [fromEmployeeId], references: [id])
+
+  toEmployeeId         String
+  toEmployee           Employee        @relation("TransferToEmployee", fields: [toEmployeeId], references: [id])
+
+  status               TransferStatus  @default(REQUESTED)
+
+  approvedById         String?
+  approvedBy           Employee?       @relation("TransferApprover", fields: [approvedById], references: [id])
+
+  requestedAt          DateTime        @default(now())
+  resolvedAt           DateTime?
+
+  createdAt            DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// RESOURCE BOOKING
+// ---------------------------------------------------------------------------
+
+model Booking {
+  id             String        @id @default(cuid())
+  assetId        String
+  asset          Asset         @relation(fields: [assetId], references: [id])
+
+  requesterId    String
+  requester      Employee      @relation("BookingRequester", fields: [requesterId], references: [id])
+
+  startTime      DateTime
+  endTime        DateTime
+  purpose        String?
+
+  status         BookingStatus @default(UPCOMING)
+
+  createdAt      DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  // Overlap validation is enforced in application logic (query for
+  // status IN (UPCOMING, ONGOING) AND startTime < newEnd AND endTime > newStart)
+  @@index([assetId, startTime, endTime])
+}
+
+// ---------------------------------------------------------------------------
+// MAINTENANCE
+// ---------------------------------------------------------------------------
+
+model MaintenanceRequest {
+  id             String              @id @default(cuid())
+  assetId        String
+  asset          Asset               @relation(fields: [assetId], references: [id])
+
+  raisedById     String
+  raisedBy       Employee            @relation("MaintenanceRaisedBy", fields: [raisedById], references: [id])
+
+  issueDescription String
+  priority       MaintenancePriority @default(MEDIUM)
+  photoUrl       String?
+
+  status         MaintenanceStatus   @default(PENDING)
+
+  approvedById   String?
+  approvedBy     Employee?           @relation("MaintenanceApprover", fields: [approvedById], references: [id])
+
+  technicianId   String?
+  technician     Employee?           @relation("MaintenanceTechnician", fields: [technicianId], references: [id])
+
+  resolutionNote String?
+  resolvedAt     DateTime?
+
+  createdAt      DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([assetId, status])
+}
+
+// ---------------------------------------------------------------------------
+// AUDITS
+// ---------------------------------------------------------------------------
+
+model AuditCycle {
+  id           String            @id @default(cuid())
+  name         String
+  scopeDepartmentId String?
+  scopeLocation String?
+  startDate    DateTime
+  endDate      DateTime
+  status       AuditCycleStatus  @default(DRAFT)
+
+  assignments  AuditAssignment[]
+  items        AuditItem[]
+
+  createdAt    DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+}
+
+model AuditAssignment {
+  id           String     @id @default(cuid())
+  cycleId      String
+  cycle        AuditCycle @relation(fields: [cycleId], references: [id])
+  auditorId    String
+  auditor      Employee   @relation(fields: [auditorId], references: [id])
+
+  createdAt    DateTime   @default(now())
+
+  @@unique([cycleId, auditorId])
+}
+
+model AuditItem {
+  id           String                   @id @default(cuid())
+  cycleId      String
+  cycle        AuditCycle               @relation(fields: [cycleId], references: [id])
+  assetId      String
+  asset        Asset                    @relation(fields: [assetId], references: [id])
+
+  result       AuditVerificationResult  @default(PENDING)
+  notes        String?
+  verifiedAt   DateTime?
+
+  createdAt    DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+
+  @@unique([cycleId, assetId])
+}
+
+// ---------------------------------------------------------------------------
+// NOTIFICATIONS & ACTIVITY LOG
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id           String            @id @default(cuid())
+  recipientId  String
+  recipient    Employee          @relation(fields: [recipientId], references: [id])
+
+  type         NotificationType
+  message      String
+  // Free-form payload for deep-linking, e.g. { "assetId": "...", "bookingId": "..." }
+  payload      Json?
+  isRead       Boolean           @default(false)
+
+  createdAt    DateTime          @default(now())
+
+  @@index([recipientId, isRead])
+}
+
+model ActivityLog {
+  id           String   @id @default(cuid())
+  actorId      String
+  actor        Employee @relation(fields: [actorId], references: [id])
+
+  action       String   // e.g. "ASSET_ALLOCATED", "MAINTENANCE_APPROVED"
+  entityType   String   // e.g. "Asset", "Booking"
+  entityId     String
+  details      Json?
+
+  createdAt    DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorId])
+}
